@@ -21,6 +21,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	bt "github.com/joeycumines/go-behaviortree"
 )
@@ -874,4 +875,227 @@ func (v *collidingView) Close() error              { return nil }
 
 func (p *collidingProvider) OpenStateView(StateViewRequest) (TypedStateView[*collidingCondition], error) {
 	return &collidingView{state: p.state}, nil
+}
+
+// TestConsecutiveRebuildsAreBounded proves a permanently failing refinement
+// reports a planner error instead of churning identities and revisions forever.
+func TestConsecutiveRebuildsAreBounded(t *testing.T) {
+	cond := &sealedCondition{key: "x", expected: "done"}
+	state := &sealedState{variables: map[string]any{"x": "start"}}
+	failedAction := &sealedAction{
+		effects: Effects{&sealedEffect{key: "x", value: "done"}},
+		node:    bt.New(func([]bt.Node) (bt.Status, error) { return bt.Failure, nil }),
+	}
+	provider := (&sealedProvider{coherence: CoherenceSnapshot}).with(
+		state.Variable,
+		func(*sealedCondition) ([]Action[*sealedCondition], error) {
+			return []Action[*sealedCondition]{failedAction}, nil
+		},
+	)
+	plan, err := NewCaptured(state, []Conditions[*sealedCondition]{{cond}}, WithStateViews[*sealedCondition](provider))
+	if err != nil {
+		t.Fatalf("NewCaptured: %v", err)
+	}
+	var sawBudgetError bool
+	for i := 0; i < 16; i++ {
+		result := plan.TickCaptured(TickEnvironment{})
+		if result.PlannerError != nil && strings.Contains(result.PlannerError.Message, "did not converge") {
+			sawBudgetError = true
+			break
+		}
+	}
+	if !sawBudgetError {
+		t.Fatalf("permanently failing plan did not report a rebuild budget error; count=%d", plan.rebuildCount)
+	}
+}
+
+// TestLiveViewRebuildBudgetDoesNotLockOutRecovery proves a captured plan that
+// uses the default live view (which reports no world revision) still gets a
+// fresh rebuild trial after the bound, so a later world change can recover.
+func TestLiveViewRebuildBudgetDoesNotLockOutRecovery(t *testing.T) {
+	cond := &sealedCondition{key: "x", expected: "done"}
+	state := &sealedState{variables: map[string]any{"x": "start"}}
+	failedAction := &sealedAction{
+		effects: Effects{&sealedEffect{key: "x", value: "done"}},
+		node:    bt.New(func([]bt.Node) (bt.Status, error) { return bt.Failure, nil }),
+	}
+	provider := (&sealedProvider{coherence: CoherenceLive}).with(
+		state.Variable,
+		func(*sealedCondition) ([]Action[*sealedCondition], error) {
+			return []Action[*sealedCondition]{failedAction}, nil
+		},
+	)
+	plan, err := NewCaptured(state, []Conditions[*sealedCondition]{{cond}})
+	if err != nil {
+		t.Fatalf("NewCaptured: %v", err)
+	}
+	// A provider whose view reports only the plan revision has the same
+	// no-world-revision shape as the default live view, while the failing
+	// action guarantees the stale/budget path is actually exercised.
+	plan.config.views = &noRevisionProvider{inner: provider}
+	sawStale := false
+	for i := 0; i < 8; i++ {
+		result := plan.TickCaptured(TickEnvironment{})
+		if plan.stale {
+			sawStale = true
+		}
+		if result.PlannerError != nil && strings.Contains(result.PlannerError.Message, "did not converge") {
+			t.Fatalf("a no-revision view permanently locked out recovery at tick %d", i)
+		}
+	}
+	if !sawStale {
+		t.Fatal("fixture never armed the stale flag; budget path was not exercised")
+	}
+}
+
+// noRevisionProvider wraps a typed provider and strips its world revision,
+// matching the default live view's StateRevision shape for budget tests.
+type noRevisionProvider struct {
+	inner *sealedProvider
+}
+
+func (p *noRevisionProvider) OpenStateView(req StateViewRequest) (TypedStateView[*sealedCondition], error) {
+	view, err := p.inner.OpenStateView(req)
+	if err != nil {
+		return nil, err
+	}
+	return &noRevisionView{inner: view}, nil
+}
+
+type noRevisionView struct {
+	inner TypedStateView[*sealedCondition]
+}
+
+func (v *noRevisionView) Variable(key any) (any, error) { return v.inner.Variable(key) }
+func (v *noRevisionView) Actions(failed *sealedCondition) ([]Action[*sealedCondition], error) {
+	return v.inner.Actions(failed)
+}
+func (v *noRevisionView) Revision() StateRevision {
+	return StateRevision{PlanRevision: v.inner.Revision().PlanRevision}
+}
+func (v *noRevisionView) Coherence() StateCoherence { return CoherenceLive }
+func (v *noRevisionView) Close() error              { return v.inner.Close() }
+
+// TestAttemptIDEchoedByTickExecution pins the documented echo of the caller's
+// ticket into the captured result.
+func TestAttemptIDEchoedByTickExecution(t *testing.T) {
+	plan, _, _ := newSealedFixture(t, CoherenceSnapshot)
+	result := tickUntilSettled(t, plan)
+	if result.AttemptID != "attempt-1" {
+		t.Fatalf("AttemptID = %q, want attempt-1", result.AttemptID)
+	}
+}
+
+// TestExplicitStatusSettersBumpVersion pins Version as a mutation signal even
+// when the mutation comes from an explicit setter rather than a recorded tick.
+func TestExplicitStatusSettersBumpVersion(t *testing.T) {
+	var s NodeStatus
+	s.SetTickCount(3)
+	if got := s.Snapshot().Version; got != 1 {
+		t.Fatalf("version after SetTickCount = %d, want 1", got)
+	}
+	s.SetLastStatus(bt.Success)
+	if got := s.Snapshot().Version; got != 2 {
+		t.Fatalf("version after SetLastStatus = %d, want 2", got)
+	}
+}
+
+// TestBudgetExhaustionRecordsRootFailure proves the synthetic status record
+// on a non-convergence tick keeps the root tick count and status in step with
+// the reported TickExecution.
+func TestBudgetExhaustionRecordsRootFailure(t *testing.T) {
+	plan, _, _ := newSealedFixture(t, CoherenceSnapshot)
+	fractions := plan.state.(*sealedState)
+	fractions.apply = func() {}
+	cond := &sealedCondition{key: "x", expected: "done"}
+	failed := &sealedAction{
+		effects: Effects{&sealedEffect{key: "x", value: "done"}},
+		node:    bt.New(func([]bt.Node) (bt.Status, error) { return bt.Failure, nil }),
+	}
+	provider := (&sealedProvider{coherence: CoherenceSnapshot}).with(
+		fractions.Variable,
+		func(*sealedCondition) ([]Action[*sealedCondition], error) {
+			return []Action[*sealedCondition]{failed}, nil
+		},
+	)
+	plan.config.views = provider
+	plan.config.observer = &sealedObserver{}
+	plan.config.verifier = sealedVerifier{}
+	_ = cond
+	var before NodeStatusSnapshot
+	for i := 0; i < 16; i++ {
+		before = plan.root.status.Snapshot()
+		result := plan.TickCaptured(TickEnvironment{})
+		if result.PlannerError == nil || !strings.Contains(result.PlannerError.Message, "did not converge") {
+			continue
+		}
+		after := plan.root.status.Snapshot()
+		if after.TickCount != before.TickCount+1 || after.LastStatus != bt.Failure {
+			t.Fatalf("budget tick did not record status: before=%+v after=%+v", before, after)
+		}
+		return
+	}
+	t.Fatal("budget error never occurred")
+}
+
+// TestIncrTickCountBumpsVersion pins the last explicit status mutator that
+// had no direct assertion.
+func TestIncrTickCountBumpsVersion(t *testing.T) {
+	var s NodeStatus
+	if got := s.IncrTickCount(); got != 1 {
+		t.Fatalf("IncrTickCount = %d, want 1", got)
+	}
+	if got := s.Snapshot().Version; got != 1 {
+		t.Fatalf("version after IncrTickCount = %d, want 1", got)
+	}
+}
+
+// TestInspectionAfterSearchMissDoesNotDeadlock proves a stale refinement is
+// not rebuilt from an inspection path that holds go-behaviortree's
+// non-reentrant valueSync lock. The test takes that lock explicitly through
+// bt.Node.Value; the old code rebuilt inside bt() from a GetFrame->Value call,
+// which could hang the whole process.
+func TestInspectionAfterSearchMissDoesNotDeadlock(t *testing.T) {
+	cond := &sealedCondition{key: "x", expected: "done"}
+	state := &sealedState{variables: map[string]any{"x": "start"}}
+	failed := &sealedAction{
+		effects: Effects{&sealedEffect{key: "x", value: "done"}},
+		node:    bt.New(func([]bt.Node) (bt.Status, error) { return bt.Failure, nil }),
+	}
+	provider := (&sealedProvider{coherence: CoherenceSnapshot}).with(
+		state.Variable,
+		func(*sealedCondition) ([]Action[*sealedCondition], error) {
+			return []Action[*sealedCondition]{failed}, nil
+		},
+	)
+	plan, err := NewCaptured(state, []Conditions[*sealedCondition]{{cond}}, WithStateViews[*sealedCondition](provider))
+	if err != nil {
+		t.Fatalf("NewCaptured: %v", err)
+	}
+	sawStale := false
+	for i := 0; i < 8; i++ {
+		plan.TickCaptured(TickEnvironment{})
+		if plan.stale {
+			sawStale = true
+			break
+		}
+	}
+	if !sawStale {
+		t.Fatal("fixture never armed the stale flag")
+	}
+	// bt.Node.Value takes go-behaviortree's non-reentrant package mutex. If a
+	// stale rebuild happened inside bt(), inspection from this path would
+	// re-enter init() -> captureFrame -> bt.GetFrame -> Node.Value and hang.
+	done := make(chan struct{}, 1)
+	go func() {
+		node := plan.Node()
+		node.Value(struct{}{}) // takes valueCallMutex
+		NodeCount(node)
+		done <- struct{}{}
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("inspection deadlocked after a search miss")
+	}
 }

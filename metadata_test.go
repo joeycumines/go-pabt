@@ -540,3 +540,19 @@ func TestNodeStatus_MarshalJSON(t *testing.T) {
 		}
 	})
 }
+
+// TestNodeInfoProviderForwardsStatus proves a wrapped NodeInfo still answers
+// statusKey through nodeInfoProvider, so GetNodeStatus works through the
+// wrapper.
+func TestNodeInfoProviderForwardsStatus(t *testing.T) {
+	status := &NodeStatus{}
+	status.SetLastStatus(bt.Success)
+	wrapped := nodeInfoProvider{info: &NodeInfo{Type: NodeTypeGoalRoot, Status: status}}
+	got, ok := wrapped.Value(statusKey{})
+	if !ok || got != status {
+		t.Fatalf("nodeInfoProvider.Value(statusKey{}) = %p, %v; want %p, true", got, ok, status)
+	}
+	if got, ok := wrapped.Value(nodeInfoKey{}); !ok || got != wrapped.info {
+		t.Fatal("nodeInfoProvider did not forward nodeInfoKey")
+	}
+}

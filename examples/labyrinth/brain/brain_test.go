@@ -245,8 +245,10 @@ func TestEveryTickProducesEncodedFrame(t *testing.T) {
 	if frame.PlanRevision == 0 {
 		t.Fatalf("frame plan revision is zero")
 	}
-	if frame.Coherence != string(pabt.CoherenceRevisioned) {
-		t.Fatalf("frame coherence = %q, want %q", frame.Coherence, pabt.CoherenceRevisioned)
+	// The state view is an immutable snapshot of the condition-visible values,
+	// so its coherence is stronger than a merely revisioned live view.
+	if frame.Coherence != string(pabt.CoherenceSnapshot) {
+		t.Fatalf("frame coherence = %q, want %q", frame.Coherence, pabt.CoherenceSnapshot)
 	}
 	if len(frame.Nodes) == 0 {
 		t.Fatalf("frame has no nodes")
@@ -518,5 +520,70 @@ func TestI5ReplanLogDistinguishesRepairFromReplan(t *testing.T) {
 	frame = b.Tick("attempt")
 	if len(frame.ReplanEvents) != before {
 		t.Fatalf("quiet tick changed replan log: %d -> %d", before, len(frame.ReplanEvents))
+	}
+}
+
+// TestStateViewIsAnImmutableSnapshot proves a view's variable reads and its
+// revision stay bound to the world at open time, even when the live world view
+// changes afterwards. That is what makes CoherenceSnapshot an honest label.
+func TestStateViewIsAnImmutableSnapshot(t *testing.T) {
+	m, _, minotaur := newTestWorld(t)
+	worldView := &WorldView{PlayerDetected: false, Caught: false}
+	state := NewState(worldView, m, &minotaur.Pos)
+	view, err := NewViewProvider(state).OpenStateView(pabt.StateViewRequest{PlanRevision: 7})
+	if err != nil {
+		t.Fatalf("OpenStateView: %v", err)
+	}
+	beforeRev := view.Revision()
+	beforeVal, err := view.Variable(KeyCaught)
+	if err != nil || beforeVal != false {
+		t.Fatalf("initial caught = %v, err = %v", beforeVal, err)
+	}
+	worldView.Caught = true
+	afterVal, err := view.Variable(KeyCaught)
+	if err != nil || afterVal != false {
+		t.Fatalf("snapshot changed to %v, err = %v", afterVal, err)
+	}
+	if afterRev := view.Revision(); afterRev != beforeRev {
+		t.Fatalf("revision changed from %+v to %+v", beforeRev, afterRev)
+	}
+	if view.Coherence() != pabt.CoherenceSnapshot {
+		t.Fatalf("coherence = %q, want %q", view.Coherence(), pabt.CoherenceSnapshot)
+	}
+	if beforeRev.PlanRevision != 7 {
+		t.Fatalf("plan revision = %d, want 7", beforeRev.PlanRevision)
+	}
+}
+
+// TestObserverAndVerifierUseSuppliedView proves the observer and verifier read
+// the view carried in the request, not their own live State.
+func TestObserverAndVerifierUseSuppliedView(t *testing.T) {
+	m, _, minotaur := newTestWorld(t)
+	state := NewState(&WorldView{Caught: false}, m, &minotaur.Pos)
+	view, err := NewViewProvider(state).OpenStateView(pabt.StateViewRequest{})
+	if err != nil {
+		t.Fatalf("OpenStateView: %v", err)
+	}
+	// The live state says Caught=true after the view was snapshotted; reads
+	// through the request's view must still see the snapshot's false.
+	state.world.Caught = true
+	effects := []pabt.EffectOccurrence{{ID: "e1", Key: KeyCaught, Value: false, ValueKnown: true}}
+	req := pabt.ActionObservationRequest{Effects: effects, View: view}
+	obs, err := NewObserver(state).ObserveExecution(req)
+	if err != nil {
+		t.Fatalf("ObserveExecution: %v", err)
+	}
+	if len(obs.EffectValues) != 1 || obs.EffectValues[0].Value != false {
+		t.Fatalf("observer ignored req.View: %+v", obs.EffectValues)
+	}
+	verdicts, err := NewVerifier(state).VerifyTransitions(pabt.TransitionRequest{
+		Effects: effects,
+		View:    view,
+	})
+	if err != nil {
+		t.Fatalf("VerifyTransitions: %v", err)
+	}
+	if len(verdicts) != 1 || verdicts[0].Result != pabt.RelationPreserves {
+		t.Fatalf("verifier ignored req.View: %+v", verdicts)
 	}
 }

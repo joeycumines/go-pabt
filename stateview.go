@@ -142,15 +142,16 @@ func NewLiveStateViewProvider[T Condition](state State[T]) *LiveStateViewProvide
 }
 
 // OpenStateView implements [TypedStateViewProvider].
-func (p *LiveStateViewProvider[T]) OpenStateView(StateViewRequest) (TypedStateView[T], error) {
+func (p *LiveStateViewProvider[T]) OpenStateView(req StateViewRequest) (TypedStateView[T], error) {
 	if p == nil || p.state == nil {
 		return nil, fmt.Errorf(`pabt: nil state for live state view`)
 	}
-	return liveStateView[T]{state: p.state}, nil
+	return liveStateView[T]{state: p.state, planRevision: req.PlanRevision}, nil
 }
 
 type liveStateView[T Condition] struct {
-	state State[T]
+	state        State[T]
+	planRevision uint64
 }
 
 func (v liveStateView[T]) Variable(key any) (any, error) { return v.state.Variable(key) }
@@ -159,7 +160,9 @@ func (v liveStateView[T]) Actions(failed T) ([]Action[T], error) {
 	return v.state.Actions(failed)
 }
 
-func (liveStateView[T]) Revision() StateRevision { return StateRevision{} }
+func (v liveStateView[T]) Revision() StateRevision {
+	return StateRevision{PlanRevision: v.planRevision}
+}
 
 func (liveStateView[T]) Coherence() StateCoherence { return CoherenceLive }
 

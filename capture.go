@@ -35,6 +35,7 @@ type TickEnvironment struct {
 // StatusKnown is false when the tick did not produce one of the three statuses
 // go-behaviortree defines, which is different from the tick producing Failure.
 type TickExecution struct {
+	AttemptID    string
 	Status       bt.Status
 	StatusKnown  bool
 	PlannerError *RecordedError
@@ -157,7 +158,7 @@ func (g *goal[T]) capture() *tickCapture[T] {
 // planner panics. A concurrent or reentrant call returns immediately with a
 // capture error rather than blocking or running interleaved.
 func (p *Plan[T]) TickCaptured(env TickEnvironment) (out TickExecution) {
-	out = TickExecution{PlanRevision: p.PlannerRevision(), StartedAt: time.Now()}
+	out = TickExecution{AttemptID: env.AttemptID, PlanRevision: p.PlannerRevision(), StartedAt: time.Now()}
 	if !p.gate.TryLock() {
 		out.CaptureError = &RecordedError{
 			Type:    "pabt.ErrPlannerBusy",
@@ -211,10 +212,53 @@ func (p *Plan[T]) TickCaptured(env TickEnvironment) (out TickExecution) {
 	return
 }
 
+// maxConsecutiveRebuilds bounds the number of full refinements a plan will
+// attempt against an unchanged world before reporting non-convergence. A
+// change in the condition-visible world resets the counter.
+const maxConsecutiveRebuilds = 2
+
 // tickOnce executes the root tick, unpublishing the capture on the way out so
 // a panic cannot leave the plan reporting a finished tick as an active one.
 func (p *Plan[T]) tickOnce() (status bt.Status, err error) {
 	defer p.capture.Store(nil)
+	if p.stale {
+		// Rebuild at the tick boundary: init() calls back into
+		// go-behaviortree via bt.GetFrame, whose Node.Value takes a
+		// non-reentrant package lock. Doing this inside bt() can deadlock
+		// inspection paths that are already inside Node.Value.
+		p.stale = false
+		worldRevision := StateRevision{}
+		if c := p.capture.Load(); c != nil {
+			worldRevision = c.stateRevision
+		}
+		worldRevision.PlanRevision = 0
+		if worldRevision != p.lastRebuildRevision {
+			p.lastRebuildRevision = worldRevision
+			p.rebuildCount = 0
+		}
+		// A permanently failing action would otherwise rebuild the whole
+		// tree every other tick, minting fresh identities and revisions.
+		// Bound the consecutive rebuild run for an unchanged world; a new
+		// world revision resets the budget. A view that reports no world
+		// revision at all (such as the default live view) cannot prove the
+		// world is unchanged, so every stale signal gets a fresh budget: it
+		// stays recoverable, at the cost of one rebuild per failure tick.
+		if worldRevision.WorldRevision == "" {
+			p.rebuildCount = 0
+		} else if p.rebuildCount >= maxConsecutiveRebuilds {
+			// No tick ran, but a tick outcome is still published: keep the
+			// root's status coherent with the reported failure so consumers
+			// keyed on NodeStatus.Version see the same tick count.
+			if p.root != nil && p.root.status != nil {
+				p.root.status.record(bt.Failure)
+			}
+			return bt.Failure, fmt.Errorf("pabt: refinement did not converge after %d rebuilds", p.rebuildCount)
+		}
+		p.rebuildCount++
+		if err = p.init(); err != nil {
+			return bt.Failure, err
+		}
+	}
 	tick, children := p.bt()
 	return tick(children)
 }
@@ -505,13 +549,17 @@ func (c *tickCapture[T]) afterAction(
 	})
 	// The planner, not the verifier, decides whether the bracketing reads can
 	// support an authoritative claim. Two coherent reads are not enough: the
-	// window must also contain nothing but this action.
-	for i := range verdicts {
-		verdicts[i].Authoritative = isolated &&
+	// window must also contain nothing but this action. Copy the verdicts
+	// before stamping authority: the verifier may reuse its result slice, and
+	// the snapshots of earlier ticks still refer to it.
+	owned := make([]RelationVerdict, len(verdicts))
+	copy(owned, verdicts)
+	for i := range owned {
+		owned[i].Authoritative = isolated &&
 			beforeCoherence.coherent() && afterCoherence.coherent() &&
-			verdicts[i].Err == nil
+			owned[i].Err == nil
 	}
-	ev.Relations = verdicts
+	ev.Relations = owned
 	ev.Err = mergeError(ev.Err, recordedError(verr))
 }
 

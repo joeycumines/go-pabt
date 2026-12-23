@@ -8,6 +8,7 @@ import (
 	"crypto/rand"
 	"encoding/binary"
 	"net"
+	"strings"
 	"testing"
 	"time"
 )
@@ -328,4 +329,105 @@ func TestBackpressure(t *testing.T) {
 	// SendPriority must always succeed.
 	conn.SendPriority([]byte("priority"))
 	conn.Close()
+}
+
+// TestReadFrameRejectsOversizedLength proves a 64-bit length above the frame
+// bound is rejected before allocation. The declared length is just over the
+// bound and the frame carries that many bytes, so the only possible rejection
+// is the size guard, not a short read.
+func TestReadFrameRejectsOversizedLength(t *testing.T) {
+	const huge = uint64(MaxFrameBytes) + 1
+	var hdr [10]byte
+	hdr[0] = 0x82 // FIN + binary opcode
+	hdr[1] = 127  // 64-bit extended length
+	binary.BigEndian.PutUint64(hdr[2:], huge)
+	frame := make([]byte, 0, len(hdr)+int(huge))
+	frame = append(frame, hdr[:]...)
+	frame = append(frame, make([]byte, huge)...)
+	_, err := ReadFrame(bytes.NewReader(frame))
+	if err == nil || !strings.Contains(err.Error(), "too large") {
+		t.Fatalf("ReadFrame on an oversized length = %v, want a size error", err)
+	}
+}
+
+// TestReadMessageRejectsOversizedFragment proves fragmentation cannot grow a
+// message past the same bound that each frame obeys.
+func TestReadMessageRejectsOversizedFragment(t *testing.T) {
+	// Each frame is individually under MaxFrameBytes, but their sum is not.
+	// The guard must reject while reassembling rather than allocate the full
+	// message. Two half-bound payloads plus one byte cross the bound.
+	half := make([]byte, MaxFrameBytes/2)
+	var buf bytes.Buffer
+	WriteFrame(&buf, false, OpText, half, nil)
+	WriteFrame(&buf, false, OpContinuation, half, nil)
+	WriteFrame(&buf, true, OpContinuation, []byte{1}, nil)
+
+	server, client := net.Pipe()
+	defer server.Close()
+	defer client.Close()
+	go func() { client.Write(buf.Bytes()) }()
+
+	conn := NewConn(server, bufio.NewReader(server), 10)
+	_, _, err := conn.ReadMessage()
+	if err == nil || !strings.Contains(err.Error(), "too large") {
+		t.Fatalf("ReadMessage on an oversized fragment = %v, want a size error", err)
+	}
+}
+
+// TestReadMessageHonoursReadDeadline proves ReadMessage applies a deadline to
+// the underlying connection: a peer that stops mid-frame cannot hold the
+// handler forever. A short deadline is set directly to keep the test fast.
+func TestReadMessageHonoursReadDeadline(t *testing.T) {
+	server, client := net.Pipe()
+	defer server.Close()
+	defer client.Close()
+	conn := NewConn(server, bufio.NewReader(server), 10)
+	oldTimeout := ReadIdleTimeout
+	ReadIdleTimeout = 20 * time.Millisecond
+	defer func() { ReadIdleTimeout = oldTimeout }()
+	_, _, err := conn.ReadMessage()
+	if err == nil {
+		t.Fatal("ReadMessage succeeded with an expired read deadline")
+	}
+	if ne, ok := err.(net.Error); !ok || !ne.Timeout() {
+		t.Fatalf("ReadMessage error = %v, want a timeout", err)
+	}
+}
+
+// TestReadMessageClearsReadDeadline proves the per-message deadline is cleared
+// when ReadMessage returns. A raw read on the same connection must not inherit
+// the short deadline that ReadMessage used for its own frame.
+func TestReadMessageClearsReadDeadline(t *testing.T) {
+	server, client := net.Pipe()
+	defer server.Close()
+	defer client.Close()
+	conn := NewConn(server, bufio.NewReader(server), 10)
+	oldTimeout := ReadIdleTimeout
+	ReadIdleTimeout = 15 * time.Millisecond
+	defer func() { ReadIdleTimeout = oldTimeout }()
+
+	// Write a complete frame, then let ReadMessage set and clear its deadline.
+	var buf bytes.Buffer
+	WriteFrame(&buf, true, OpText, []byte("ok"), nil)
+	go func() { client.Write(buf.Bytes()) }()
+	if _, _, err := conn.ReadMessage(); err != nil {
+		t.Fatalf("ReadMessage: %v", err)
+	}
+
+	// Now perform a raw read with no writer. If the deferred clear is removed,
+	// the 15ms deadline is still armed and this read times out immediately. If
+	// the clear ran, the read blocks and is interrupted by the test deadline.
+	done := make(chan error, 1)
+	go func() { _, err := server.Read(make([]byte, 1)); done <- err }()
+	select {
+	case err := <-done:
+		if ne, ok := err.(net.Error); ok && ne.Timeout() {
+			t.Fatal("raw read inherited the ReadMessage deadline")
+		}
+		if err != nil {
+			t.Fatalf("raw read: %v", err)
+		}
+	case <-time.After(120 * time.Millisecond):
+		// Expected: no armed deadline, so the read keeps blocking.
+	}
 }

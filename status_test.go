@@ -17,6 +17,7 @@
 package pabt
 
 import (
+	"encoding/json"
 	"testing"
 
 	"strings"
@@ -391,5 +392,23 @@ func TestMergeErrorKeepsBothTypes(t *testing.T) {
 	}
 	if mergeError(nil, nil) != nil {
 		t.Error("merging two nil errors produced an error")
+	}
+}
+
+// TestNodeStatusSnapshotJSONIncludesLastStatus proves the snapshot's JSON tag
+// publishes LastStatus, so a serialized snapshot can be round-tripped without
+// inventing or losing the status.
+func TestNodeStatusSnapshotJSONIncludesLastStatus(t *testing.T) {
+	snap := NodeStatusSnapshot{TickCount: 2, LastStatus: bt.Success, StatusPresent: true, Version: 3}
+	data, err := json.Marshal(snap)
+	if err != nil {
+		t.Fatalf("MarshalJSON: %v", err)
+	}
+	var m map[string]any
+	if err := json.Unmarshal(data, &m); err != nil {
+		t.Fatalf("Unmarshal: %v", err)
+	}
+	if got := int(m["lastStatus"].(float64)); got != int(bt.Success) {
+		t.Fatalf("lastStatus = %v, want %d; json=%s", m["lastStatus"], bt.Success, data)
 	}
 }

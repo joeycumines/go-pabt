@@ -5,9 +5,11 @@ package ws
 import (
 	"bufio"
 	"encoding/binary"
+	"fmt"
 	"net"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 // Conn is a server-side WebSocket connection. It manages reader/writer
@@ -43,6 +45,10 @@ func NewConn(conn net.Conn, br *bufio.Reader, queueSize int) *Conn {
 // ReadMessage reads the next complete message, handling fragmentation,
 // ping/pong, and close frames. Returns the opcode and payload.
 func (c *Conn) ReadMessage() (Opcode, []byte, error) {
+	if err := c.conn.SetReadDeadline(time.Now().Add(ReadIdleTimeout)); err != nil {
+		return 0, nil, err
+	}
+	defer c.conn.SetReadDeadline(time.Time{})
 	for {
 		frame, err := ReadFrame(c.br)
 		if err != nil {
@@ -65,6 +71,11 @@ func (c *Conn) ReadMessage() (Opcode, []byte, error) {
 			continue
 
 		case OpContinuation:
+			if len(c.fragBuf)+len(frame.Payload) > MaxFrameBytes {
+				c.fragBuf = nil
+				c.fragOp = 0
+				return 0, nil, fmt.Errorf("ws: fragmented message too large")
+			}
 			c.fragBuf = append(c.fragBuf, frame.Payload...)
 			if frame.FIN {
 				op := c.fragOp

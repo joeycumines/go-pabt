@@ -117,7 +117,12 @@ func (n *node[T]) generateOr(goal []Conditions[T]) (or []*preconditions[T], err 
 		n.tick = bt.Sequence
 	case 1:
 		n.preconditions = &preconditions[T]{root: n}
-		n.typ = NodeTypePreconditionsRoot
+		// The same node is the goal root, an action root, or a preconditions
+		// root depending on the caller. Keep an explicit type the caller set;
+		// only infer PreconditionsRoot when none was assigned.
+		if n.typ == NodeTypeUnknown {
+			n.typ = NodeTypePreconditionsRoot
+		}
 		or = []*preconditions[T]{n.preconditions}
 	default:
 		n.tick = bt.Selector

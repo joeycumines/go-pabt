@@ -120,3 +120,114 @@ func TestGameEventLogWiring(t *testing.T) {
 		t.Fatalf("ResetEvents must clear the log, got %d", len(recs))
 	}
 }
+
+// TestEventRecordsDetachNestedPayloads proves a consumer cannot change the
+// authoritative log by mutating a container nested inside a returned record.
+func TestEventRecordsDetachNestedPayloads(t *testing.T) {
+	el := &eventLog{}
+	el.append(7, Event{Type: "stunned", Data: map[string]any{
+		"pos": []float64{1, 2},
+	}})
+	recs := el.snapshot()
+	pos := recs[0].Data.(map[string]any)["pos"].([]float64)
+	pos[0] = 99
+	if got := el.snapshot()[0].Data.(map[string]any)["pos"].([]float64)[0]; got != 1 {
+		t.Fatalf("authoritative payload changed through a returned record: %v", got)
+	}
+}
+
+// TestEventRecordsDetachNestedStructPayloads proves the clone is not limited
+// to a fixed set of container types; an unlisted payload shape still cannot
+// mutate the authoritative log through a returned record.
+func TestEventRecordsDetachNestedStructPayloads(t *testing.T) {
+	type payload struct {
+		Tags []string
+	}
+	el := &eventLog{}
+	el.append(1, Event{Type: "custom", Data: map[string]any{"body": &payload{Tags: []string{"a"}}}})
+	recs := el.snapshot()
+	recs[0].Data.(map[string]any)["body"].(*payload).Tags[0] = "mutated"
+	got := el.snapshot()[0].Data.(map[string]any)["body"].(*payload).Tags[0]
+	if got != "a" {
+		t.Fatalf("authoritative nested struct payload changed through a returned record: %q", got)
+	}
+}
+
+// TestEventRecordsCloneHandlesCycles proves a cyclic payload is cloned
+// without recursion or aliasing the authoritative log.
+func TestEventRecordsCloneHandlesCycles(t *testing.T) {
+	payload := map[string]any{"name": "root"}
+	payload["self"] = payload
+	el := &eventLog{}
+	el.append(1, Event{Type: "cycle", Data: payload})
+	recs := el.snapshot()
+	clone := recs[0].Data.(map[string]any)
+	if clone["self"].(map[string]any)["name"] != "root" {
+		t.Fatal("cyclic clone lost payload data")
+	}
+	clone["name"] = "mutated"
+	if original := el.snapshot()[0].Data.(map[string]any)["name"]; original != "root" {
+		t.Fatalf("authoritative cyclic payload changed through clone: %v", original)
+	}
+}
+
+// TestEventRecordsCloneHandlesSharedAddress proves a slice and a pointer to
+// its first element do not collide in the clone's visited set.
+func TestEventRecordsCloneHandlesSharedAddress(t *testing.T) {
+	values := []int{1, 2}
+	payload := map[string]any{"values": values, "first": &values[0]}
+	el := &eventLog{}
+	el.append(1, Event{Type: "shared", Data: payload})
+	recs := el.snapshot()
+	got := recs[0].Data.(map[string]any)
+	if got["values"].([]int)[0] != 1 || *got["first"].(*int) != 1 {
+		t.Fatalf("shared-address payload cloned incorrectly: %+v", got)
+	}
+}
+
+// TestEventRecordsClonePreservesUnexportedFields proves the clone keeps the
+// full value of a payload struct with unexported fields, without aliasing.
+func TestEventRecordsClonePreservesUnexportedFields(t *testing.T) {
+	type payload struct {
+		Public  string
+		private []string
+	}
+	el := &eventLog{}
+	el.append(1, Event{Type: "private", Data: payload{Public: "a", private: []string{"x"}}})
+	clone := el.snapshot()[0].Data.(payload)
+	if clone.Public != "a" || len(clone.private) != 1 || clone.private[0] != "x" {
+		t.Fatalf("clone lost unexported fields: %+v", clone)
+	}
+	clone.private[0] = "mutated"
+	original := el.snapshot()[0].Data.(payload)
+	if original.private[0] != "x" {
+		t.Fatalf("authoritative payload changed through clone: %+v", original)
+	}
+}
+
+// TestEventRecordsClonePreservesUnexportedFieldsNestedInMap proves cloning a
+// struct with unexported fields stored as a map value does not panic.
+func TestEventRecordsClonePreservesUnexportedFieldsNestedInMap(t *testing.T) {
+	type payload struct {
+		Public  string
+		private string
+	}
+	el := &eventLog{}
+	el.append(1, Event{Type: "nested", Data: map[string]any{
+		"body": &payload{Public: "a", private: "b"},
+	}})
+	recs := el.snapshot()
+	clone := recs[0].Data.(map[string]any)["body"].(*payload)
+	if clone.Public != "a" || clone.private != "b" {
+		t.Fatalf("nested clone lost fields: %+v", clone)
+	}
+	// Mutating through a pointer inside the cloned map must not reach the
+	// authoritative log. A value-struct assignment would only test map
+	// aliasing; this checks deep pointer/field cloning.
+	clone.Public = "mutated"
+	clone.private = "mutated"
+	original := el.snapshot()[0].Data.(map[string]any)["body"].(*payload)
+	if original.Public != "a" || original.private != "b" {
+		t.Fatalf("authoritative log changed through nested clone: %+v", original)
+	}
+}

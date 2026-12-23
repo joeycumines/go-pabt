@@ -130,6 +130,16 @@ type (
 		// are kept apart from tick callbacks because they describe a world that
 		// never ticked.
 		construction []CallbackEvidence
+
+		// stale records that a search miss invalidated the current refinement.
+		// It is consumed by the tick boundary (tickOnce), never by bt(): bt()
+		// is also called by inspection paths that may already hold
+		// go-behaviortree's non-reentrant valueSync lock, where init() would
+		// deadlock. rebuildCount bounds consecutive rebuilds that the world
+		// did not justify: a new condition-visible state resets the budget.
+		stale               bool
+		rebuildCount        int
+		lastRebuildRevision StateRevision
 	}
 
 	// IPlan is an alias for a [Plan] without a more-specific [Condition] type.
@@ -344,14 +354,12 @@ func (p *Plan[T]) bt() (bt.Tick, []bt.Node) {
 		}
 		cf, ok := p.root.search()
 		if !ok {
-			// No failed unexpanded precondition found. The tree is fully expanded.
-			// Return Failure so the caller can handle convergence or retry.
-			// We intentionally do NOT set p.root = nil here because doing so would
-			// trigger init() on the next Tick(), which calls generateOr()->generateAnd()
-			// ->captureFrame()->node.Value(). Since go-behaviortree v1.11.0's Value()
-			// uses a non-reentrant sync.Mutex (valueSync), re-init during or after a
-			// tree traversal causes a re-entrant deadlock. Keeping p.root intact allows
-			// subsequent Ticks to re-search the existing tree safely.
+			// No failed unexpanded precondition found: the tree is fully
+			// expanded and an action failed for another reason, which means an
+			// older refinement may no longer be valid. Flag the tree stale;
+			// tickOnce rebuilds at the next tick boundary, outside any
+			// go-behaviortree value traversal.
+			p.stale = true
 			status = bt.Failure
 			return
 		}

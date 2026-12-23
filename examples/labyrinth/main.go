@@ -273,6 +273,10 @@ func handleWebSocket(w http.ResponseWriter, r *http.Request, g *game.Game) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
+		// A write failure must unblock the read loop below: otherwise the
+		// handler waits on <-done while the reader waits for another frame,
+		// and neither the session nor its subscriptions are released.
+		defer func() { conn.Close() }()
 		for {
 			select {
 			case data, ok := <-snapCh:
@@ -286,9 +290,17 @@ func handleWebSocket(w http.ResponseWriter, r *http.Request, g *game.Game) {
 				if !ok {
 					return
 				}
+				encoded, err := json.Marshal(evt.Data)
+				if err != nil {
+					// An unencodable payload (for example a cycle) must not be
+					// sent as an empty or partial event. Skip it and keep the
+					// connection alive for the next genuine event.
+					log.Printf("ws: encode event data: %v", err)
+					continue
+				}
 				data, err := proto.EncodeEvent(proto.Event{
 					Type: evt.Type,
-					Data: mustMarshal(evt.Data),
+					Data: encoded,
 				})
 				if err != nil {
 					continue
@@ -464,9 +476,4 @@ func snapshotToProto(snap *world.Snapshot) proto.SnapshotPayload {
 		})
 	}
 	return p
-}
-
-func mustMarshal(v interface{}) json.RawMessage {
-	data, _ := json.Marshal(v)
-	return data
 }

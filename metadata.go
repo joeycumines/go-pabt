@@ -165,8 +165,11 @@ type nodeInfoProvider struct {
 }
 
 func (p nodeInfoProvider) Value(key any) (any, bool) {
-	if _, ok := key.(nodeInfoKey); ok {
+	switch key.(type) {
+	case nodeInfoKey:
 		return p.info, true
+	case statusKey:
+		return p.info.Status, true
 	}
 	return nil, false
 }

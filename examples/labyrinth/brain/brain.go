@@ -5,7 +5,6 @@ package brain
 import (
 	"fmt"
 	"math"
-	"sync/atomic"
 
 	"github.com/joeycumines/go-pabt"
 	"github.com/joeycumines/go-pabt/examples/labyrinth/maze"
@@ -27,10 +26,6 @@ type Brain struct {
 	// state and planner.
 	state *State
 	plan  *pabt.Plan[Condition]
-
-	// worldRevision increments on every world view mutation so the state view
-	// can report a CoherenceRevisioned revision.
-	worldRevision atomic.Uint64
 
 	// paused skips TickCaptured when true. The actor's decisions freeze but
 	// the game does not pause.
@@ -85,7 +80,7 @@ func (b *Brain) buildPlan() error {
 	plan, err := pabt.NewCaptured(
 		b.state,
 		goal,
-		pabt.WithStateViews[Condition](NewViewProvider(b.state, b)),
+		pabt.WithStateViews[Condition](NewViewProvider(b.state)),
 		pabt.WithExecutionObserver[Condition](NewObserver(b.state)),
 		pabt.WithTransitionVerifier[Condition](NewVerifier(b.state)),
 	)
@@ -115,11 +110,6 @@ func (b *Brain) detectPlanChange(rev uint64) {
 		b.logReplanEvent(ReplanEvent{Type: "repair", Reason: "subtree expanded", Revision: rev})
 	}
 	b.lastPlanRevision = rev
-}
-
-// WorldRevision returns the current world view revision.
-func (b *Brain) WorldRevision() uint64 {
-	return b.worldRevision.Load()
 }
 
 // SetMoveSpeed sets the per-tick movement distance this actor's move actions
@@ -154,7 +144,6 @@ func (b *Brain) AlertPlayerPos(pos maze.Vec2) {
 	b.world.LastKnownPos = pos
 	b.world.HasLastKnown = true
 	b.world.SearchExhausted = false
-	b.worldRevision.Add(1)
 }
 
 // Engaged reports whether the brain is actively engaged with the player
@@ -273,7 +262,6 @@ func (b *Brain) UpdateWorldView(snap *world.Snapshot, self *world.Minotaur) {
 	// Same-element mobs are hostile to the player (no player-directed yielding).
 	b.world.AllyYielding = false
 
-	b.worldRevision.Add(1)
 }
 
 // Tick runs one planner tick and encodes the BT frame. It returns the encoded
@@ -312,7 +300,15 @@ func (b *Brain) TickDebug(attemptID string) (*BTFrame, string) {
 		b.movedLastTick = false
 		return nil, "paused"
 	}
+	var prePos maze.Vec2
+	if b.selfPos != nil {
+		prePos = *b.selfPos
+	}
 	result := b.plan.TickCaptured(pabt.TickEnvironment{AttemptID: attemptID})
+	var postPos maze.Vec2
+	if b.selfPos != nil {
+		postPos = *b.selfPos
+	}
 	b.movedLastTick = b.state.movedThisTick
 	b.state.movedThisTick = false
 	b.detectPlanChange(result.Snapshot.PlanRevision)
@@ -321,6 +317,7 @@ func (b *Brain) TickDebug(attemptID string) (*BTFrame, string) {
 	frame.WorldView = b.worldViewFrame()
 	frame.ReplanEvents = append(frame.ReplanEvents, b.replanLog...)
 	b.lastFrame = frame
+	b.lastTelemetry = b.buildTickTelemetry(prePos, postPos, b.movedLastTick, frame)
 
 	diag := fmt.Sprintf("status=%v statusKnown=%v", result.Status, result.StatusKnown)
 	if result.PlannerError != nil {
@@ -367,7 +364,6 @@ func (b *Brain) InjectWorldView(playerPos maze.Vec2) {
 	b.world.LastKnownPos = playerPos
 	b.world.HasLastKnown = true
 	b.world.SearchExhausted = false
-	b.worldRevision.Add(1)
 }
 
 // WorldViewCopy returns a copy of the current world view, for inspection.

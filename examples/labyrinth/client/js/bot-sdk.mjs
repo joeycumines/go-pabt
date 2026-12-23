@@ -311,6 +311,7 @@ export function projectMove(move, yaw) {
 }
 
 function clamp(v, lo, hi) {
+    if (!Number.isFinite(v)) return lo;
     return v < lo ? lo : (v > hi ? hi : v);
 }
 

@@ -289,7 +289,11 @@ func EncodeFrame(snap pabt.TickSnapshot, path pabt.Path[Condition]) *BTFrame {
 	var executingActionID pabt.OccurrenceID
 	if len(snap.Executions) > 0 {
 		lastExec := snap.Executions[len(snap.Executions)-1]
-		executingActionID = lastExec.Execution.ActionID
+		// Executions are appended when an action finishes, so only a running
+		// last execution is still active. A completed one is not executing.
+		if lastExec.Execution.Status == bt.Running {
+			executingActionID = lastExec.Execution.ActionID
+		}
 	}
 
 	// Show all actions with their costs.

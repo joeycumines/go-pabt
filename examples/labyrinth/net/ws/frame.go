@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
+	"time"
 )
 
 // Opcode identifies the frame type per RFC 6455 section 5.2.
@@ -28,6 +29,17 @@ type Frame struct {
 	Mask    [4]byte
 	Payload []byte
 }
+
+// MaxFrameBytes bounds a single frame payload accepted by ReadFrame. Server
+// messages are small JSON envelopes; a fixed bound rejects oversized frames
+// before allocation so a network peer cannot force an unbounded allocation.
+const MaxFrameBytes = 1 << 20
+
+// ReadIdleTimeout bounds the time a peer may spend sending one complete
+// message. It prevents a client that stops mid-frame from holding a server
+// handler and its subscriptions indefinitely. Tests in this package may
+// shorten it to exercise the timeout without waiting a full minute.
+var ReadIdleTimeout = 60 * time.Second
 
 // ReadFrame reads one frame from r. It handles 7-bit, 16-bit, and 64-bit
 // payload lengths, and the masking bit.
@@ -57,10 +69,14 @@ func ReadFrame(r io.Reader) (Frame, error) {
 			return Frame{}, err
 		}
 		v := binary.BigEndian.Uint64(ext[:])
-		if v > uint64(^uint(0)) {
+		const maxInt = uint64(^uint(0) >> 1)
+		if v > maxInt || v > MaxFrameBytes {
 			return Frame{}, fmt.Errorf("ws: frame too large: %d", v)
 		}
 		payloadLen = int(v)
+	}
+	if payloadLen > MaxFrameBytes {
+		return Frame{}, fmt.Errorf("ws: frame too large: %d", payloadLen)
 	}
 
 	if f.Masked {

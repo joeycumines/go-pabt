@@ -293,7 +293,7 @@ export class Inspector {
             data: e.data,
         }));
         const merged = samples.concat(events);
-        merged.sort((a, b) => (a.epochMs - b.epochMs) || (a.kind < b.kind ? -1 : 1));
+        merged.sort((a, b) => (a.epochMs - b.epochMs) || (a.kind === b.kind ? 0 : (a.kind < b.kind ? -1 : 1)));
         return merged;
     }
 
@@ -365,7 +365,7 @@ export class Inspector {
             shotsFired: this.provider.shotsFired ? this.provider.shotsFired() : 0,
             shotsHit: eventCounts.stunned || 0,
             damageTaken,
-            deaths: eventCounts.death || 0,
+            deaths: eventCounts.caught || 0,
             gateDistanceNow: gateNow === null ? null : Number(gateNow.toFixed(2)),
             gateDistanceMin: gateMin === Infinity ? null : Number(gateMin.toFixed(2)),
             gateDistanceMinAt: gateMinAt,

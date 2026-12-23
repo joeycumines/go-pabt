@@ -473,6 +473,9 @@ func (g *Game) tickLogic(w *world.World) {
 				} else {
 					killedByFaction = true
 				}
+				// The source is reported once, for the tick in which this
+				// actor was spawned. Keep the map bounded to the live roster.
+				delete(g.spawnKillSource, m.ID)
 			}
 		}
 		actorRecs = append(actorRecs, ActorTickRecord{
@@ -542,12 +545,15 @@ func (g *Game) tickLogic(w *world.World) {
 	// Escalation schedule. Respawns hold the roster at TargetActorCount, so
 	// escalation must not add past the cap or a long session grows the field
 	// without bound.
-	for _, round := range g.escalationRounds {
+	for i, round := range g.escalationRounds {
 		if w.Round == round {
 			if len(w.Minotaurs) >= TargetActorCount+2 {
 				continue
 			}
-			g.spawnActor(ActorType(w.Round / 300 % 4))
+			// Escalation rounds replay the four-faction cycle. The schedule
+			// has three entries, so this reinforces brute, swarm and caster
+			// in turn; a fourth round would reinforce stalker.
+			g.spawnActor(ActorType(i % 4))
 			g.broadcastEvent(Event{
 				Type: "spawn",
 				Data: map[string]interface{}{
@@ -714,6 +720,11 @@ func (g *Game) submitWorldResetIfTerminal(sess *PlayerSession) {
 		g.Brains = nil
 		g.Histories = nil
 		g.actorStates = nil
+		// Drop per-actor bookkeeping from the old roster. Otherwise every
+		// reset (and every respawn) leaves an entry behind forever while the
+		// live roster stays at TargetActorCount.
+		g.knownActors = make(map[string]bool, TargetActorCount)
+		g.spawnKillSource = make(map[string]string, TargetActorCount)
 		for i := 0; i < TargetActorCount; i++ {
 			g.spawnActor(ActorType(i % 4))
 		}

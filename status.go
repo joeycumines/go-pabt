@@ -53,11 +53,12 @@ func ValidateStatus(s bt.Status) error {
 //
 // Tick count, last status, and version are read from a single immutable value,
 // so a reader can never observe a tick count paired with the status of a
-// different tick. Version increases once per recorded tick and lets a consumer
-// detect that two reads came from different ticks.
+// different tick. Version increases on every published mutation, including a
+// recorded tick and an explicit setter, so a cached reader can detect that the
+// snapshot changed.
 type NodeStatusSnapshot struct {
 	TickCount     int       `json:"tickCount"`
-	LastStatus    bt.Status `json:"-"`
+	LastStatus    bt.Status `json:"lastStatus"`
 	StatusPresent bool      `json:"statusPresent"`
 	Version       uint64    `json:"version"`
 }
@@ -91,6 +92,7 @@ func (s *NodeStatus) TickCount() int {
 func (s *NodeStatus) SetTickCount(n int) {
 	s.update(func(v NodeStatusSnapshot) NodeStatusSnapshot {
 		v.TickCount = n
+		v.Version++
 		return v
 	})
 }
@@ -100,6 +102,7 @@ func (s *NodeStatus) IncrTickCount() int {
 	var out int
 	s.update(func(v NodeStatusSnapshot) NodeStatusSnapshot {
 		v.TickCount++
+		v.Version++
 		out = v.TickCount
 		return v
 	})
@@ -116,6 +119,7 @@ func (s *NodeStatus) SetLastStatus(status bt.Status) {
 	s.update(func(v NodeStatusSnapshot) NodeStatusSnapshot {
 		v.LastStatus = status
 		v.StatusPresent = ValidateStatus(status) == nil
+		v.Version++
 		return v
 	})
 }
@@ -202,5 +206,9 @@ func GetNodeStatus(v bt.Valuer) (*NodeStatus, bool) {
 	if s == nil {
 		return nil, false
 	}
-	return s.(*NodeStatus), true
+	st, ok := s.(*NodeStatus)
+	if !ok || st == nil {
+		return nil, false
+	}
+	return st, true
 }
